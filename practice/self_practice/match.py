@@ -8,15 +8,15 @@ from collections import Counter
 import chess
 import chess.pgn
 
-import bot_v40 as bot_a
-import bot_v44 as bot_b
+import bot_v44 as bot_a
+import bot_v51 as bot_b
 
-NAME_A = "v4.0"
-NAME_B = "v4.4"
+NAME_A = "v4.4"
+NAME_B = "v5.1"
 TIME_PER_MOVE = 0.25         # Round 1: 0.25s | Round 2: 0.50s | Round 3: 1.00s
 TIME_TOLERANCE = 0.05        # League's 50ms overhead tolerance
 MAX_PLIES = 200              # League's 200-ply draw limit
-OUT_PGN = "v40_vs_v44.pgn"
+OUT_PGN = "v44_vs_v51.pgn"
 
 # Fixed set of 30 Chess960 positions -> 60 paired games (swapped colors)
 POSITIONS = [

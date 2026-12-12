@@ -4,11 +4,11 @@ Usage: py practice/self_practice/bench.py
 """
 import time
 import chess
-import bot_v40 as bot_a
-import bot_v44 as bot_b
+import bot_v44 as bot_a
+import bot_v52 as bot_b
 
-NAME_A = "v4.0"
-NAME_B = "v4.4"
+NAME_A = "v4.4"
+NAME_B = "v5.2"
 TIME_PER_MOVE = 0.25  # match your league's per-move time limit
 
 # 5 critical middlegame positions from your SF2100 Chess960 suite

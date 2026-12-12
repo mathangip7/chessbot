@@ -1,19 +1,18 @@
 """
-Chessbot League 2026 - bot.py (v4.4)
+Chessbot League 2026 - bot.py (v5.1)
 
-Built cleanly on v4.3 with full 5-stage lazy move generation:
-- Negamax + alpha-beta, iterative deepening with depth >= 3 aspiration windows
-- Tightened time budget (0.228s at 0.25s, 0.460s at 0.5s) + stack=False root copy
-- Full staged move generation strictly via python-chess:
-    1. TT move (is_legal)
-    2. Good captures (SEE >= 0) & quiet queen promotions (generate_legal_captures)
-    3. Killers & countermove (is_legal, skipping quiet move gen on cutoffs)
-    4. Remaining quiet moves (generate_legal_moves with to_mask=~enemy)
-    5. Bad captures (SEE < 0) & underpromotions
-- Depth-preserving dict TT, per-color gravity history + malus + countermove
-- Depth-1 razoring (guarded against pawn threats & king danger)
-- O(1) lazy eval in quiescence + targeted-from_mask first-ply safe checks
-- Exact v4.0 tapered evaluation & O(1) repetition tracking
+Built cleanly on v4.4's fast 5-stage search engine with bold structural eval fixes:
+- Hard-capped static king danger (<= 250 cp) so it never sacs pieces for air
+- Locked wing pawn-shield scoring (a/b/c for O-O-O, f/g/h for O-O): heavy
+  penalties for doubled shield pawns (-32), pushing shield pawns to rank 4 (-36
+  swing), and losing shield files (-44/-30 king file, -26/-18 adjacent)
+- Strong opening development (-26/minor) + anti-early-raid penalty (-28 minor /
+  -50 queen crossing into enemy half while >= 2 minors remain undeveloped)
+- Direct king-zone intrusion bonus/penalty (+28 minor / +45 heavy in enemy ring)
+- Proactive flank pawn-storm attack (4th-rank+ on opposite/unprotected wings,
+  1.4x on opposite wings, halved when ram-blocked)
+- Post-development king tropism (O(1) Chebyshev lookup) to coordinate attacks
+- Exact v4.4 search speed, lazy-eval margin, 5-stage move gen, and 0.228s budget
 
 All rules come from python-chess (legal_moves, push, pop), nothing is hard-coded.
 """
@@ -39,6 +38,7 @@ PHASE_W = [0, 0, 1, 1, 2, 4, 0]                 # game-phase weights (max 24)
 # attacker value for MVV-LVA (king is the "most valuable" attacker)
 ATT = [0, 100, 320, 330, 500, 900, 10000]
 ATK_W = (0, 0, 2, 2, 3, 5, 0)                   # king-zone attacker weights
+TROPISM_W = (0, 0, 3, 2, 2, 4, 0)               # post-development king tropism
 
 EXACT, LOWER, UPPER = 0, 1, 2
 
@@ -47,6 +47,10 @@ _BB_ALL = chess.BB_ALL
 _NOT_A = _BB_ALL ^ chess.BB_FILE_A
 _NOT_H = _BB_ALL ^ chess.BB_FILE_H
 _CORNERS = chess.BB_A1 | chess.BB_H1 | chess.BB_A8 | chess.BB_H8
+_OUTER_FLANK = chess.BB_FILE_A | chess.BB_FILE_B | chess.BB_FILE_G | chess.BB_FILE_H
+_ENEMY_HALF = (0x00000000FFFFFFFF, 0xFFFFFFFF00000000)  # [Black->ranks 1-4, White->ranks 5-8]
+_SHIELD_R1_RANK = (chess.BB_RANK_7, chess.BB_RANK_2)    # [Black, White]
+_SHIELD_R2_RANK = (chess.BB_RANK_6, chess.BB_RANK_3)
 
 # ----------------------------------------------------------------------------
 # Piece-square tables (written from White's view, rank 8 first, a-file first)
@@ -156,15 +160,24 @@ def _build_tables():
 _build_tables()
 
 # ----------------------------------------------------------------------------
-# Masks for pawn structure / king safety / pawn storms (exact v4.0 geometry)
+# Masks for pawn structure / locked king shields / flank storms / tropism
 # ----------------------------------------------------------------------------
 FILE_MASK = [chess.BB_FILES[f] for f in range(8)]
 ADJ_MASK = [
     (FILE_MASK[f - 1] if f > 0 else 0) | (FILE_MASK[f + 1] if f < 7 else 0)
     for f in range(8)
 ]
-KING_ADJ_FILES = tuple(
-    tuple(af for af in (f - 1, f + 1) if 0 <= af <= 7) for f in range(8)
+# First entry is always the king's own file; for c-file kings use (c, b, a)
+# so normal d4/d5 central pushes never penalize O-O-O shelters.
+KING_SHIELD_FILES = (
+    (0, 1, 2),  # a
+    (1, 0, 2),  # b
+    (2, 1, 0),  # c (O-O-O)
+    (3, 2, 4),  # d
+    (4, 3, 5),  # e
+    (5, 4, 6),  # f
+    (6, 5, 7),  # g (O-O)
+    (7, 6, 5),  # h
 )
 _R1_LEFT = tuple(sum(1 << f for f in range(0, kf)) for kf in range(8))
 _R1_RIGHT = tuple(sum(1 << f for f in range(kf + 1, 8)) for kf in range(8))
@@ -172,16 +185,23 @@ _R8_LEFT = tuple(m << 56 for m in _R1_LEFT)
 _R8_RIGHT = tuple(m << 56 for m in _R1_RIGHT)
 
 PASSED_MASK = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
-SHIELD_R1 = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
-SHIELD_R2 = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
-STORM_MASK = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
-KING_ZONE = [0] * 64  # tight 9-square king ring
-CMD = [0] * 64        # centre manhattan distance
+STORM_CLOSE = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
+STORM_EARLY = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
+KING_ZONE = [0] * 64                                         # tight 9-square king ring
+DEFENDER_ZONE = {chess.WHITE: [0] * 64, chess.BLACK: [0] * 64}
+CMD = [0] * 64                                               # centre manhattan distance
+CHEB_DIST = [
+    [max(abs((a & 7) - (b & 7)), abs((a >> 3) - (b >> 3))) for b in range(64)]
+    for a in range(64)
+]
 
 
 def _build_masks():
-    w_storm_ranks = chess.BB_RANK_2 | chess.BB_RANK_3 | chess.BB_RANK_4
-    b_storm_ranks = chess.BB_RANK_7 | chess.BB_RANK_6 | chess.BB_RANK_5
+    w_close_ranks = chess.BB_RANK_2 | chess.BB_RANK_3 | chess.BB_RANK_4
+    b_close_ranks = chess.BB_RANK_7 | chess.BB_RANK_6 | chess.BB_RANK_5
+    w_back3 = chess.BB_RANK_1 | chess.BB_RANK_2 | chess.BB_RANK_3
+    b_back3 = chess.BB_RANK_8 | chess.BB_RANK_7 | chess.BB_RANK_6
+
     for sq in range(64):
         f, r = sq & 7, sq >> 3
         files = FILE_MASK[f] | ADJ_MASK[f]
@@ -195,20 +215,21 @@ def _build_masks():
         PASSED_MASK[chess.WHITE][sq] = wm
         PASSED_MASK[chess.BLACK][sq] = bm
 
-        # Split pawn shield: 1 rank ahead (untouched) vs 2 ranks ahead (pushed)
-        SHIELD_R1[chess.WHITE][sq] = (files & chess.BB_RANKS[r + 1]) if r < 7 else 0
-        SHIELD_R2[chess.WHITE][sq] = (files & chess.BB_RANKS[r + 2]) if r < 6 else 0
-        SHIELD_R1[chess.BLACK][sq] = (files & chess.BB_RANKS[r - 1]) if r > 0 else 0
-        SHIELD_R2[chess.BLACK][sq] = (files & chess.BB_RANKS[r - 2]) if r > 1 else 0
-
-        # Enemy pawn storm zone (includes a-file for c-file castled kings)
-        sfiles = files | (FILE_MASK[0] if f == 2 else 0)
+        # Wing storm files match the king's true shield files (never d/e for wing kings)
+        sfiles = 0
+        for ff in KING_SHIELD_FILES[f]:
+            sfiles |= FILE_MASK[ff]
         if r <= 1:
-            STORM_MASK[chess.WHITE][sq] = sfiles & w_storm_ranks
+            STORM_CLOSE[chess.WHITE][sq] = sfiles & w_close_ranks
+            STORM_EARLY[chess.WHITE][sq] = sfiles & _OUTER_FLANK & chess.BB_RANK_5
         if r >= 6:
-            STORM_MASK[chess.BLACK][sq] = sfiles & b_storm_ranks
+            STORM_CLOSE[chess.BLACK][sq] = sfiles & b_close_ranks
+            STORM_EARLY[chess.BLACK][sq] = sfiles & _OUTER_FLANK & chess.BB_RANK_4
 
-        KING_ZONE[sq] = chess.BB_KING_ATTACKS[sq] | (1 << sq)
+        inner = chess.BB_KING_ATTACKS[sq] | (1 << sq)
+        KING_ZONE[sq] = inner
+        DEFENDER_ZONE[chess.WHITE][sq] = (sfiles & w_back3) if r <= 1 else inner
+        DEFENDER_ZONE[chess.BLACK][sq] = (sfiles & b_back3) if r >= 6 else inner
         CMD[sq] = max(3 - f, f - 4) + max(3 - r, r - 4)
 
 
@@ -284,8 +305,7 @@ def _pawn_terms(wp, bp):
 
 
 def evaluate(board, alpha=-INF, beta=INF):
-    """Exact v4.0 tapered evaluation with an O(1) lazy gate when (alpha, beta)
-    is supplied by quiesce()."""
+    """v5.1 tapered evaluation on top of v4.4's O(1) lazy gate."""
     global _last_stm_unsafe
     pawns = board.pawns
     knights, bishops, rooks, queens = board.knights, board.bishops, board.rooks, board.queens
@@ -329,7 +349,7 @@ def evaluate(board, alpha=-INF, beta=INF):
     turn = board.turn
     hmc = board.halfmove_clock
 
-    # --- O(1) lazy eval gate (active only in quiesce() when window is finite)
+    # --- Exact v4.4 O(1) lazy eval gate (active only in quiesce())
     if alpha > -INF and hmc <= 20:
         mat_diff = (
             (wn_c - bn_c) * 320 + (wb_c - bb_c) * 330
@@ -372,9 +392,19 @@ def evaluate(board, alpha=-INF, beta=INF):
     bk = bk_bb.bit_length() - 1 if bk_bb else None
     king_sq = (bk, wk)
 
-    # Pass 1: King shelter, castling rights, trapped rooks, open files & enemy pawn storms
+    # Wing geometry (used for opposite-wing storm & attack scaling)
+    wk_f = (wk & 7) if wk is not None else -1
+    bk_f = (bk & 7) if bk is not None else -1
+    w_wing_back = wk is not None and wk < 16 and (wk_f <= 2 or wk_f >= 6)
+    b_wing_back = bk is not None and bk >= 48 and (bk_f <= 2 or bk_f >= 6)
+    both_wings = w_wing_back and b_wing_back
+    opp_wings = both_wings and (abs(wk_f - bk_f) >= 4)
+    same_wings = both_wings and (abs(wk_f - bk_f) <= 2)
+
+    # Pass 1: Locked king pawn shelter, defenders, castling, trapped rooks & flank storms
     cr = board.castling_rights
     king_weakness = [0, 0]
+    king_defenders = [0, 0]
     k_smg = [0, 0]
     k_seg = [0, 0]
 
@@ -382,6 +412,8 @@ def evaluate(board, alpha=-INF, beta=INF):
         own_p = wp if color else bp
         enemy_p = bp if color else wp
         own_rooks = wr if color else br
+        own_minors = (wn | wb) if color else (bn | bb_b)
+        enemy_heavy = (br | bq) if color else (wr | wq)
         has_cr = (cr & chess.BB_RANK_1) if color else (cr & chess.BB_RANK_8)
         smg = 15 if has_cr else 0
         seg = 0
@@ -393,27 +425,52 @@ def evaluate(board, alpha=-INF, beta=INF):
             seg += T_EG[color][6][ksq]
             kf = ksq & 7
             kr = ksq >> 3
-
-            # Split pawn shield: reward untouched rank-1 shelter over pushed rank-2 pawns
             is_wing = kf <= 2 or kf >= 6
-            r1_w = 14 if is_wing else 4
-            r2_w = 6 if is_wing else 2
-            r1_cnt = (own_p & SHIELD_R1[color][ksq]).bit_count()
-            r2_cnt = (own_p & SHIELD_R2[color][ksq]).bit_count()
-            smg += r1_w * r1_cnt + r2_w * r2_cnt
-
             on_back_two = (kr <= 1) if color else (kr >= 6)
-            if on_back_two:
-                if r1_cnt == 0:
-                    weakness += 1 if r2_cnt >= 2 else 2
-                elif r1_cnt == 1 and r2_cnt == 0:
-                    weakness += 1
-                if kf == 3 or kf == 4:
-                    weakness += 1
-            else:
-                weakness += 3
 
-            # Penalize trapping a back-rank rook after losing castling rights (Chess960-safe, O(1))
+            if not on_back_two:
+                weakness += 3
+            elif kf == 3 or kf == 4:
+                weakness += 1
+
+            # Unified locked pawn-shield + open/semi-open file + doubled-shield check
+            r1_rank = _SHIELD_R1_RANK[color]
+            r2_rank = _SHIELD_R2_RANK[color]
+            for idx_f, ff in enumerate(KING_SHIELD_FILES[kf]):
+                fm = FILE_MASK[ff]
+                pf = own_p & fm
+                if not pf:
+                    if idx_f == 0:
+                        if not (enemy_p & fm):
+                            smg -= 44
+                            weakness += 2
+                        else:
+                            smg -= 30
+                            weakness += 1
+                    else:
+                        if not (enemy_p & fm):
+                            smg -= 26
+                            weakness += 1
+                        else:
+                            smg -= 18
+                elif is_wing and on_back_two:
+                    if pf & (pf - 1):  # doubled pawns in front of wing king
+                        smg -= 32
+                        weakness += 1
+                    if pf & r1_rank:
+                        smg += 22      # untouched locked shield
+                    elif pf & r2_rank:
+                        smg += 6       # pushed once (luft)
+                    else:
+                        smg -= 14      # pushed twice+ (opened own shelter!)
+                        weakness += 1
+
+            # Count nearby friendly minors (used ONLY to mitigate incoming attack danger)
+            if enemy_heavy:
+                def_cnt = (own_minors & DEFENDER_ZONE[color][ksq]).bit_count()
+                king_defenders[color] = 3 if def_cnt > 3 else def_cnt
+
+            # Penalize trapping a back-rank rook after losing castling rights (Chess960-safe)
             if color:
                 if ksq < 8:
                     if kf >= 4 and (own_rooks & _R1_RIGHT[kf]) and not (cr & _R1_RIGHT[kf]):
@@ -427,27 +484,11 @@ def evaluate(board, alpha=-INF, beta=INF):
                     elif kf <= 3 and (own_rooks & _R8_LEFT[kf]) and not (cr & _R8_LEFT[kf]):
                         smg -= 35
 
-            # Open and semi-open files on and adjacent to king
-            fmask = FILE_MASK[kf]
-            if not (own_p & fmask):
-                if not (enemy_p & fmask):
-                    smg -= 32
-                    weakness += 2
-                else:
-                    smg -= 22
-                    weakness += 1
-            for af in KING_ADJ_FILES[kf]:
-                afm = FILE_MASK[af]
-                if not (own_p & afm):
-                    if not (enemy_p & afm):
-                        smg -= 18
-                        weakness += 1
-                    else:
-                        smg -= 12
-
-            # Enemy pawn storm against back-two-rank king when opponent has heavy pieces
-            if on_back_two and ((br | bq) if color else (wr | wq)):
-                storm_bb = enemy_p & STORM_MASK[color][ksq]
+            # Proactive & defensive enemy pawn storms (symmetric: drives our flank attacks too!)
+            if on_back_two and enemy_heavy:
+                storm_bb = enemy_p & STORM_CLOSE[color][ksq]
+                if not same_wings:
+                    storm_bb |= enemy_p & STORM_EARLY[color][ksq]
                 while storm_bb:
                     lsb = storm_bb & -storm_bb
                     psq = lsb.bit_length() - 1
@@ -456,26 +497,40 @@ def evaluate(board, alpha=-INF, beta=INF):
                     pfm = FILE_MASK[psq & 7]
                     if color:
                         dist = pr
+                        ram_blocked = bool((lsb >> 8) & own_p)
                         unopposed = not (own_p & pfm & (lsb - 1))
                     else:
                         dist = 7 - pr
+                        ram_blocked = bool((lsb << 8) & own_p)
                         unopposed = not (own_p & pfm & ~((lsb << 1) - 1))
+
                     if dist == 1:
-                        smg -= 36
-                        weakness += 2
+                        pen = 50
+                        dw = 2
                     elif dist == 2:
-                        smg -= 42 if unopposed else 28
-                        weakness += 2 if unopposed else 1
+                        pen = 48 if unopposed else 32
+                        dw = 2 if unopposed else 1
+                    elif dist == 3:
+                        pen = 26 if unopposed else 16
+                        dw = 1 if unopposed else 0
                     else:
-                        smg -= 20 if unopposed else 12
-                        if unopposed:
-                            weakness += 1
+                        pen = 16 if unopposed else 8
+                        dw = 0
+
+                    if ram_blocked:
+                        pen >>= 1
+                        dw = 0
+                    if opp_wings:
+                        pen = (pen * 7) // 5
+
+                    smg -= pen
+                    weakness += dw
 
         king_weakness[color] = weakness
         k_smg[color] = smg
         k_seg[color] = seg
 
-    # Pass 2: Pieces, safe mobility, development, rooks & dynamic king-zone attacks
+    # Pass 2: Development, anti-early-raids, mobility, rooks, intrusion, tropism & capped danger
     pawn_threatened = [False, False]
     atk_danger = [0, 0]
 
@@ -501,10 +556,20 @@ def evaluate(board, alpha=-INF, beta=INF):
         smg = k_smg[color]
         seg = k_seg[color]
 
-        # Opening development: penalize minor pieces left on the back rank
+        # Strong opening development & anti-early-raid discipline
         back_rank = chess.BB_RANK_1 if color else chess.BB_RANK_8
         undev_minors = ((own_knights | own_bishops) & back_rank).bit_count()
-        smg -= 12 * undev_minors
+        if undev_minors:
+            smg -= 26 * undev_minors
+            if undev_minors >= 2:
+                ehalf = _ENEMY_HALF[color]
+                minor_raiders = ((own_knights | own_bishops) & ehalf).bit_count()
+                if minor_raiders:
+                    smg -= 28 * minor_raiders
+                if own_queens and not (own_queens & back_rank):
+                    smg -= 12 * undev_minors
+                    if own_queens & ehalf:
+                        smg -= 50
 
         if has_bpair:
             smg += 30
@@ -524,6 +589,8 @@ def evaluate(board, alpha=-INF, beta=INF):
         has_queen = bool(own_queens)
         enemy_ksq = king_sq[not color]
         enemy_kz = KING_ZONE[enemy_ksq] if enemy_ksq is not None else 0
+        use_tropism = enemy_ksq is not None and has_queen and undev_minors <= 1
+        cheb_ek = CHEB_DIST[enemy_ksq] if use_tropism else None
         atk_cnt = 0
         atk_w = 0
 
@@ -535,6 +602,8 @@ def evaluate(board, alpha=-INF, beta=INF):
             base = MOB_BASE[pt]
             w = MOB_W[pt]
             aw = ATK_W[pt]
+            tw = TROPISM_W[pt]
+            intr_bonus = 45 if pt >= 4 else 28
             while bb:
                 lsb = bb & -bb
                 sq = lsb.bit_length() - 1
@@ -550,11 +619,6 @@ def evaluate(board, alpha=-INF, beta=INF):
                 else:
                     att = (_DA[sq][_DM[sq] & occ] | _RA[sq][_RM[sq] & occ]
                            | _FA[sq][_FM[sq] & occ])
-                    # Penalize early queen raids (especially into enemy territory)
-                    if undev_minors >= 2 and not (lsb & back_rank):
-                        smg -= 12 * undev_minors
-                        if (sq >= 32) if color else (sq < 32):
-                            smg -= 30
                     # Penalize corner-stranded queens while opponent still has pieces
                     if (lsb & _CORNERS) and enemy_mr_ge2:
                         smg -= 30
@@ -578,7 +642,13 @@ def evaluate(board, alpha=-INF, beta=INF):
                         smg -= 50
                         seg -= 30
 
+                # Post-development king tropism (pulls pieces toward enemy king)
+                if use_tropism:
+                    smg += tw * (7 - cheb_ek[sq])
+
                 if enemy_kz:
+                    if lsb & enemy_kz:
+                        smg += intr_bonus  # piece directly invading enemy king box
                     kz_hits = att & enemy_kz
                     if kz_hits:
                         atk_cnt += 1
@@ -617,21 +687,26 @@ def evaluate(board, alpha=-INF, beta=INF):
                                 smg += 10
                                 seg += 18
 
-        # --- dynamic king-zone attack danger (low cap on safe kings, high cap on cracked shelters)
+        # --- dynamic king-zone attack danger (hard-capped <= 250 cp to prevent fake piece sacs)
         ew = king_weakness[not color]
         danger = 0
         if atk_cnt >= 2:
             danger = (atk_w * atk_w * 3) >> 1
             if ew >= 2:
                 danger += ew * atk_w * 3
-            cap = 130 + (ew * 50 if ew < 4 else 190)
+            if opp_wings:
+                danger = (danger * 5) // 4
+            danger -= king_defenders[not color] * 14
+            if danger < 0:
+                danger = 0
+            cap = 110 + (ew * 35 if ew < 4 else 140)
             if danger > cap:
                 danger = cap
             if not has_queen:
                 danger = (danger >> 1) if has_2rooks else (danger // 3)
             smg += danger
         elif atk_cnt == 1 and has_queen and ew >= 3:
-            danger = min(70, atk_w * ew * 3)
+            danger = min(65, atk_w * ew * 3)
             smg += danger
         atk_danger[color] = danger
 
@@ -1085,7 +1160,7 @@ def quiesce(board, alpha, beta, ply, qd):
                 if m.promotion == QUEEN:
                     caps.append((10000 + PV[QUEEN], m))
 
-    # first-ply safe direct checks with targeted from_mask (exact v4.0 horizon)
+    # first-ply safe direct checks with targeted from_mask (exact v4.4 horizon)
     if qd == 0 and stand + 180 >= alpha:
         enemy_color = not turn
         ek_bb = board.kings & board.occupied_co[enemy_color]
